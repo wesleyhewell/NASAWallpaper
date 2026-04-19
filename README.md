@@ -68,6 +68,33 @@ All runtime data is stored in `~/.nasa_wallpaper/` (outside this repo):
 
 Images accumulate at roughly 2–10 MB/day depending on the photo. Clean up old ones manually by deleting files from `~/.nasa_wallpaper/images/`.
 
+## Starting and Stopping
+
+To stop the menu bar app (removes it from the menu bar until you start it again):
+```bash
+launchctl stop com.nasawallpaper.menubar
+```
+
+To start it again:
+```bash
+launchctl start com.nasawallpaper.menubar
+```
+
+To disable it entirely so it no longer starts at login:
+```bash
+launchctl unload ~/Library/LaunchAgents/com.nasawallpaper.menubar.plist
+```
+
+To re-enable it:
+```bash
+launchctl load ~/Library/LaunchAgents/com.nasawallpaper.menubar.plist
+```
+
+The same commands work for the 6am fetch job — replace `menubar` with `fetch`. To manually trigger a fetch at any time:
+```bash
+cd /path/to/NASAWallpaper && .venv/bin/python3 nasa_wallpaper.py
+```
+
 ## Uninstalling
 
 ```bash
