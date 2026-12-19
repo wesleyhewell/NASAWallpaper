@@ -2,66 +2,68 @@
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
-DATA_DIR="$HOME/.nasa_wallpaper"
-LAUNCH_AGENTS="$HOME/Library/LaunchAgents"
-PYTHON="/opt/homebrew/opt/python@3.12/bin/python3.12"
-UV="/opt/homebrew/bin/uv"
+# shellcheck source=common.sh
+source "$PROJECT_DIR/common.sh"
+
+PYTHON_VERSION="$(cat "$PROJECT_DIR/.python-version")"  # Change Python here only
+VENV="$PROJECT_DIR/.venv"
+VENV_PYTHON="$VENV/bin/python3"
 
 echo "=== NASA APOD Wallpaper Installer ==="
 echo
 
-# --- 1. Verify dependencies ---
-if ! command -v "$PYTHON" &>/dev/null; then
-    echo "ERROR: Python 3.12 not found at $PYTHON"
-    echo "Install with: brew install python@3.12"
+# --- 1. Verify requirements ---
+MACOS_MAJOR="$(sw_vers -productVersion | cut -d. -f1)"
+if [ "$MACOS_MAJOR" -lt 13 ]; then
+    echo "ERROR: macOS 13 or later is required (this Mac has $(sw_vers -productVersion))."
     exit 1
 fi
 
-if ! command -v "$UV" &>/dev/null; then
+# Homebrew puts uv in /opt/homebrew on Apple silicon and /usr/local on Intel.
+UV="$(command -v uv || true)"
+for CANDIDATE in /opt/homebrew/bin/uv /usr/local/bin/uv; do
+    if [ -z "$UV" ] && [ -x "$CANDIDATE" ]; then
+        UV="$CANDIDATE"
+    fi
+done
+if [ -z "$UV" ]; then
     echo "ERROR: uv not found."
     echo "Install with: brew install uv"
     exit 1
 fi
 
 # --- 2. Create virtual environment ---
-echo "Creating virtual environment with Python 3.12..."
-"$UV" venv --python "$PYTHON" --clear "$PROJECT_DIR/.venv"
+# A uv-managed Python isn't removed when Homebrew upgrades its own Pythons,
+# so the venv keeps working. uv downloads it on first use.
+echo "Creating virtual environment with Python $PYTHON_VERSION..."
+"$UV" venv --quiet --python "$PYTHON_VERSION" --managed-python --clear "$VENV"
 
-echo "Installing Python dependencies (rumps, requests, Pillow)..."
-"$UV" pip install --quiet --python "$PROJECT_DIR/.venv/bin/python3" rumps requests Pillow
+echo "Installing Python dependencies from requirements.txt..."
+"$UV" pip sync --quiet --python "$VENV_PYTHON" "$PROJECT_DIR/requirements.txt"
+
+# rumps can only show notifications when an Info.plist with a bundle ID sits
+# beside the Python binary. --clear above deletes it, so write it every time.
+/usr/libexec/PlistBuddy -c 'Add :CFBundleIdentifier string "com.nasawallpaper.menubar"' \
+    "$VENV/bin/Info.plist" >/dev/null
 
 # --- 3. Create runtime data directories ---
 mkdir -p "$DATA_DIR/images" "$DATA_DIR/logs"
 echo "Data directory: $DATA_DIR"
 
-# --- 4. NASA API key setup ---
-CONFIG_FILE="$DATA_DIR/config.json"
-if [ ! -f "$CONFIG_FILE" ]; then
-    echo
-    echo "NASA API Key Setup"
-    echo "  DEMO_KEY works for personal use (30 req/hour, 50/day)."
-    echo "  Get a free unlimited key at: https://api.nasa.gov/"
-    echo -n "Enter your NASA API key [DEMO_KEY]: "
-    read -r API_KEY
-    API_KEY="${API_KEY:-DEMO_KEY}"
-    printf '{"api_key": "%s"}\n' "$API_KEY" > "$CONFIG_FILE"
-    chmod 600 "$CONFIG_FILE"
-    echo "API key saved to $CONFIG_FILE"
-else
-    echo "Config already exists at $CONFIG_FILE (skipping API key prompt)"
-fi
-
-# --- 5. Generate and install LaunchAgent plists ---
+# --- 4. Generate and install LaunchAgent plists ---
 echo
 echo "Installing LaunchAgents..."
+mkdir -p "$LAUNCH_AGENTS"
 
 generate_plist() {
     local LABEL="$1"
     local SCRIPT="$2"
     local RUN_AT_LOAD="$3"
-    local KEEP_ALIVE="$4"
-    local SCHEDULE="$5"   # optional XML block for StartCalendarInterval
+    local SCHEDULE="$4"   # optional XML block for StartCalendarInterval
+    local NAME="${LABEL##*.}"
 
+    # No KeepAlive: launchd would relaunch the menu bar app after Quit or `launchctl stop`.
+    # Output goes to *_out.log; fetch.log belongs to the fetcher's own rotating logger.
     cat <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
@@ -72,56 +74,54 @@ generate_plist() {
     <string>${LABEL}</string>
     <key>ProgramArguments</key>
     <array>
-        <string>${PROJECT_DIR}/.venv/bin/python3</string>
+        <string>${VENV_PYTHON}</string>
         <string>${PROJECT_DIR}/${SCRIPT}</string>
     </array>
     ${SCHEDULE}
     <key>RunAtLoad</key>
     <${RUN_AT_LOAD}/>
-    <key>KeepAlive</key>
-    <${KEEP_ALIVE}/>
     <key>LimitLoadToSessionType</key>
     <string>Aqua</string>
     <key>StandardOutPath</key>
-    <string>${DATA_DIR}/logs/${LABEL##*.}.log</string>
+    <string>${DATA_DIR}/logs/${NAME}_out.log</string>
     <key>StandardErrorPath</key>
-    <string>${DATA_DIR}/logs/${LABEL##*.}_err.log</string>
+    <string>${DATA_DIR}/logs/${NAME}_err.log</string>
 </dict>
 </plist>
 EOF
 }
 
 FETCH_SCHEDULE="<key>StartCalendarInterval</key>
-    <dict><key>Hour</key><integer>6</integer><key>Minute</key><integer>0</integer></dict>
-    <key>ThrottleInterval</key><integer>60</integer>"
+    <dict><key>Hour</key><integer>6</integer><key>Minute</key><integer>0</integer></dict>"
 
-generate_plist "com.nasawallpaper.fetch"   "nasa_wallpaper.py" "false" "false" "$FETCH_SCHEDULE" \
-    > "$LAUNCH_AGENTS/com.nasawallpaper.fetch.plist"
-generate_plist "com.nasawallpaper.menubar" "menu_bar_app.py"   "true"  "true"  "" \
-    > "$LAUNCH_AGENTS/com.nasawallpaper.menubar.plist"
+generate_plist "$FETCH_LABEL"   "nasa_wallpaper.py" "false" "$FETCH_SCHEDULE" > "$(plist_path "$FETCH_LABEL")"
+generate_plist "$MENUBAR_LABEL" "menu_bar_app.py"   "true"  ""                > "$(plist_path "$MENUBAR_LABEL")"
 
-for LABEL in com.nasawallpaper.fetch com.nasawallpaper.menubar; do
-    DEST="$LAUNCH_AGENTS/${LABEL}.plist"
+for LABEL in "${ALL_LABELS[@]}"; do
+    DEST="$(plist_path "$LABEL")"
     launchctl unload "$DEST" 2>/dev/null || true
     launchctl load "$DEST"
     echo "  Loaded: ${LABEL}.plist"
 done
 
-# --- 6. First fetch — set today's wallpaper immediately ---
+# --- 5. First fetch — set today's wallpaper immediately ---
 echo
 echo "Fetching today's NASA APOD (this may take a moment)..."
-"$PROJECT_DIR/.venv/bin/python3" "$PROJECT_DIR/nasa_wallpaper.py"
+if ! "$VENV_PYTHON" "$PROJECT_DIR/nasa_wallpaper.py"; then
+    echo "WARNING: The first fetch failed. Details in $DATA_DIR/logs/fetch.log"
+    echo "         The 6am job will try again tomorrow, or use Fetch Today Now in the menu bar."
+fi
 
 echo
 echo "=== Installation complete! ==="
 echo
 echo "What was set up:"
 echo "  - Wallpaper will update automatically every day at 6:00am"
-echo "  - Menu bar app will start at next login (or you can start it now)"
+echo "  - Menu bar app is running now and will start at every login"
 echo "  - Downloaded images stored in: $DATA_DIR/images/"
 echo "  - Logs available at: $DATA_DIR/logs/"
 echo
-echo "To start the menu bar app now (without logging out):"
-echo "  launchctl start com.wesleyhewell.nasawallpaper.menubar"
+echo "If you quit the menu bar app, start it again with:"
+echo "  launchctl start $MENUBAR_LABEL"
 echo
 echo "To uninstall, run: $PROJECT_DIR/uninstall.sh"

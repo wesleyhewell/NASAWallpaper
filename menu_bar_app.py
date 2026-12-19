@@ -1,30 +1,61 @@
 #!/usr/bin/env python3
 """
 NASA APOD Wallpaper — Menu Bar App
-Provides a persistent macOS menu bar icon with two key actions:
-  - View Today's APOD (opens browser)
+Provides a persistent macOS menu bar icon with these actions:
+  - View Current APOD (opens the page for the picture on the desktop now)
   - Revert to Yesterday (sets yesterday's wallpaper)
-Also automatically re-applies the wallpaper when a display is connected.
+  - Fetch Today Now
+Also re-applies the current wallpaper when a display is connected or disconnected.
 """
 
-import objc
 import subprocess
 import sys
 import webbrowser
 from datetime import date, timedelta
 from pathlib import Path
 
+import objc
 import rumps
-from AppKit import NSApplication, NSApplicationActivationPolicyAccessory, NSWorkspace  # noqa: F401
-from Foundation import NSNotificationCenter
+from AppKit import NSApplication, NSApplicationActivationPolicyAccessory
+from Foundation import NSNotificationCenter, NSObject
 
-# Allow running from any directory
-sys.path.insert(0, str(Path(__file__).parent))
-
-from config import LOGS_DIR, load_history
+from config import APOD_HOME, LOGS_DIR, apod_today
+from history import get_current_date, get_entry
 
 VENV_PYTHON = str(Path(__file__).parent / ".venv" / "bin" / "python3")
 FETCHER = str(Path(__file__).parent / "nasa_wallpaper.py")
+
+
+def launch_fetcher(day: date) -> subprocess.Popen:
+    """Run nasa_wallpaper.py for the given date without blocking the menu bar."""
+    return subprocess.Popen(
+        [VENV_PYTHON, FETCHER, "--date", day.isoformat()],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def notify(subtitle: str, message: str):
+    """Show a notification. rumps needs an Info.plist beside the Python binary (install.sh
+    writes one); without it, log instead of crashing the timer that called this."""
+    try:
+        rumps.notification(title="NASA APOD", subtitle=subtitle, message=message)
+    except RuntimeError as e:
+        print(f"Notification failed ({subtitle}: {message}): {e}", file=sys.stderr)
+
+
+class ScreenChangeObserver(NSObject):
+    """Notification Center only delivers to Objective-C objects, which rumps.App is not."""
+
+    def initWithCallback_(self, callback):
+        self = objc.super(ScreenChangeObserver, self).init()
+        if self is None:
+            return None
+        self._callback = callback
+        return self
+
+    def screensChanged_(self, notification):
+        self._callback()
 
 
 class NASAWallpaperApp(rumps.App):
@@ -36,18 +67,20 @@ class NASAWallpaperApp(rumps.App):
             quit_button="Quit",
         )
         self.menu = [
-            rumps.MenuItem("View Today's APOD", callback=self.open_today),
+            rumps.MenuItem("View Current APOD", callback=self.open_current),
             rumps.MenuItem("Revert to Yesterday", callback=self.revert_yesterday),
             None,  # separator
             rumps.MenuItem("Fetch Today Now", callback=self.fetch_today),
             None,  # separator
         ]
-        self._revert_proc = None
+        self._pending_proc: subprocess.Popen | None = None
+        self._pending_date: date | None = None
 
-        # Register for display connection/disconnection events
+        # Keep a reference so the observer isn't garbage-collected
+        self._screen_observer = ScreenChangeObserver.alloc().initWithCallback_(self.reapply_current)
         NSNotificationCenter.defaultCenter().addObserver_selector_name_object_(
-            self,
-            objc.selector(self._screens_changed_, signature=b"v@:@"),
+            self._screen_observer,
+            "screensChanged:",
             "NSApplicationDidChangeScreenParametersNotification",
             None,
         )
@@ -59,65 +92,50 @@ class NASAWallpaperApp(rumps.App):
             return str(p)
         return None
 
-    @rumps.clicked("View Today's APOD")
-    def open_today(self, _):
-        today = date.today()
-        # APOD URL format: ap260416.html (2-digit year, month, day)
-        apod_url = f"https://apod.nasa.gov/apod/ap{today.strftime('%y%m%d')}.html"
-        webbrowser.open(apod_url)
+    def open_current(self, _):
+        day = get_current_date()
+        entry = get_entry(day) if day else None
+        webbrowser.open(entry.page_url if entry and entry.page_url else APOD_HOME)
 
-    @rumps.clicked("Revert to Yesterday")
     def revert_yesterday(self, _):
-        yesterday = (date.today() - timedelta(days=1)).isoformat()
-        self._set_date_wallpaper(yesterday, "Reverting...")
+        self._start_fetch(apod_today() - timedelta(days=1), "Reverting...")
 
-    @rumps.clicked("Fetch Today Now")
     def fetch_today(self, _):
-        today = date.today().isoformat()
-        self._set_date_wallpaper(today, "Fetching...")
+        self._start_fetch(apod_today(), "Fetching...")
 
-    def _set_date_wallpaper(self, date_str: str, loading_title: str):
-        """Launch nasa_wallpaper.py for the given date. Shows a loading indicator."""
+    def _start_fetch(self, day: date, loading_title: str):
+        """Fetch and apply the given date's APOD, showing a loading title until it finishes."""
+        if self._pending_proc is not None:
+            return  # One at a time; the running fetch will notify when done
         self.title = loading_title
-        proc = subprocess.Popen(
-            [VENV_PYTHON, FETCHER, "--date", date_str],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        self._revert_proc = proc
-        self._revert_date = date_str
-        rumps.Timer(self._check_proc_done, 2).start()
+        self._pending_proc = launch_fetcher(day)
+        self._pending_date = day
+        rumps.Timer(self._check_fetch_done, 2).start()
 
-    def _check_proc_done(self, timer):
-        proc = getattr(self, "_revert_proc", None)
-        if proc is None or proc.poll() is not None:
-            timer.stop()
-            self.title = None  # Reset to icon-only display
-            date_str = getattr(self, "_revert_date", "")
-            history = load_history()
-            entry = history.get(date_str, {})
-            title = entry.get("title", date_str)
-            rumps.notification(
-                title="NASA APOD",
-                subtitle="Wallpaper updated",
-                message=title,
-            )
-            self._revert_proc = None
-            self._revert_date = None
+    def _check_fetch_done(self, timer):
+        if self._pending_proc.poll() is None:
+            return
+        timer.stop()
+        self.title = None  # Reset to icon-only display
+        day = self._pending_date
+        succeeded = self._pending_proc.returncode == 0
+        self._pending_proc = None
+        self._pending_date = None
 
-    def _screens_changed_(self, notification):
-        """Re-apply today's wallpaper when a display is connected or disconnected."""
-        today = date.today().isoformat()
-        history = load_history()
-        entry = history.get(today, {})
-        img_path = entry.get("path", "")
-        if img_path and Path(img_path).exists():
-            # Use Popen (non-blocking) — this is called on the main thread
-            subprocess.Popen(
-                [VENV_PYTHON, FETCHER, "--date", today],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+        if succeeded:
+            entry = get_entry(day)
+            notify("Wallpaper updated", entry.title if entry and entry.title else day.isoformat())
+        else:
+            notify("Couldn't update the wallpaper", f"{day.isoformat()}: see {LOGS_DIR / 'fetch.log'}")
+
+    def reapply_current(self):
+        """Re-apply the current wallpaper when a display is connected or disconnected."""
+        if self._pending_proc is not None:
+            return  # The running fetch will set the wallpaper on every display
+        day = get_current_date()
+        entry = get_entry(day) if day else None
+        if entry and entry.image_exists:
+            launch_fetcher(day)
 
 
 if __name__ == "__main__":

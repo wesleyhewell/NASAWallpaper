@@ -1,0 +1,6 @@
+# Direct dependencies. Edit this file, then regenerate the pinned requirements.txt:
+#   uv pip compile requirements.in -o requirements.txt --python-version "$(cat .python-version)"
+rumps>=0.4.0
+requests>=2.31.0
+Pillow>=10.0.0
+pyobjc-framework-Cocoa  # menu_bar_app.py imports AppKit/Foundation directly (rumps also needs it)

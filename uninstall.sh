@@ -1,27 +1,26 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-LAUNCH_AGENTS="$HOME/Library/LaunchAgents"
+PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=common.sh
+source "$PROJECT_DIR/common.sh"
 
 echo "=== NASA APOD Wallpaper Uninstaller ==="
 echo
 
-for PLIST in \
-    com.nasawallpaper.fetch.plist \
-    com.nasawallpaper.menubar.plist
-do
-    DEST="$LAUNCH_AGENTS/$PLIST"
+for LABEL in "${ALL_LABELS[@]}"; do
+    DEST="$(plist_path "$LABEL")"
     if [ -f "$DEST" ]; then
         launchctl unload "$DEST" 2>/dev/null || true
         rm -f "$DEST"
-        echo "Removed: $PLIST"
+        echo "Removed: ${LABEL}.plist"
     else
-        echo "Not found (already removed?): $PLIST"
+        echo "Not found (already removed?): ${LABEL}.plist"
     fi
 done
 
 echo
 echo "LaunchAgents removed. The app will no longer run at login or 6am."
 echo
-echo "Downloaded images and config are still at: $HOME/.nasa_wallpaper/"
-echo "To delete them: rm -rf $HOME/.nasa_wallpaper"
+echo "Downloaded images and config are still at: $DATA_DIR/"
+echo "To delete them: rm -rf $DATA_DIR"

@@ -5,11 +5,15 @@ Fetches NASA's Astronomy Picture of the Day and sets it as the desktop wallpaper
 Called by launchd at 6am daily, and on-demand by the menu bar app.
 
 Usage: python nasa_wallpaper.py [--date YYYY-MM-DD]
+
+Exits 0 when the wallpaper was set, 1 when it wasn't.
 """
 
 import argparse
+import ipaddress
 import logging
 import logging.handlers
+import os
 import re
 import subprocess
 import sys
@@ -17,23 +21,22 @@ import urllib.parse
 from datetime import date
 from pathlib import Path
 
-# Allow running from any directory
-sys.path.insert(0, str(Path(__file__).parent))
-
 import requests
+from AppKit import NSScreen, NSWorkspace
+from Foundation import NSURL
+from PIL import Image
 
-from config import (
-    IMAGES_DIR,
-    LOGS_DIR,
-    NASA_API_BASE,
-    load_config,
-    load_history,
-    save_history,
-)
+from config import IMAGES_DIR, LOGS_DIR, apod_api_url, apod_today
+from history import HistoryEntry, get_entry, save_entry, set_current_date
+
+MIN_IMAGE_DIMENSION = 200
+
+
+class NotPublishedYet(Exception):
+    pass
 
 
 def setup_logging():
-    import os
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
     log_path = LOGS_DIR / "fetch.log"
 
@@ -51,35 +54,11 @@ def setup_logging():
 
 
 def fetch_apod(target_date: date) -> dict:
-    cfg = load_config()
-    params = {
-        "api_key": cfg["api_key"],
-        "date": target_date.isoformat(),
-        "hd": "True",
-    }
-    try:
-        resp = requests.get(NASA_API_BASE, params=params, timeout=30)
-        resp.raise_for_status()
-    except requests.HTTPError as e:
-        # Redact the URL so the API key doesn't appear in logs
-        raise requests.HTTPError(
-            f"HTTP {e.response.status_code} from NASA API for date {target_date.isoformat()}",
-            response=e.response,
-        ) from None
+    resp = requests.get(apod_api_url(target_date), timeout=30)
+    if resp.status_code == 404:
+        raise NotPublishedYet(f"NASA has no APOD for {target_date.isoformat()} (yet)")
+    resp.raise_for_status()
     return resp.json()
-
-
-def extract_youtube_id(url: str) -> str | None:
-    patterns = [
-        r"youtu\.be/([^?&/]+)",
-        r"youtube\.com/embed/([^?&/]+)",
-        r"youtube\.com/watch\?v=([^&]+)",
-    ]
-    for p in patterns:
-        m = re.search(p, url)
-        if m:
-            return m.group(1)
-    return None
 
 
 def validate_url(url: str) -> bool:
@@ -98,7 +77,6 @@ def validate_url(url: str) -> bool:
         logging.warning("Rejected local hostname in URL")
         return False
     # Block link-local and private ranges (AWS metadata, internal hosts, etc.)
-    import ipaddress
     try:
         addr = ipaddress.ip_address(host)
         if not addr.is_global:
@@ -127,13 +105,12 @@ def download_file(url: str, dest: Path) -> bool:
         return False
 
 
-def validate_image(path: Path, min_dimension: int = 200) -> bool:
+def validate_image(path: Path) -> bool:
     """Use Pillow to verify the file is a real image and not a tiny placeholder."""
     try:
-        from PIL import Image
         with Image.open(path) as img:
             w, h = img.size
-            if w < min_dimension or h < min_dimension:
+            if w < MIN_IMAGE_DIMENSION or h < MIN_IMAGE_DIMENSION:
                 logging.warning("Image too small (%dx%d) at %s", w, h, path)
                 return False
         return True
@@ -144,7 +121,6 @@ def validate_image(path: Path, min_dimension: int = 200) -> bool:
 
 def get_display_resolutions() -> list[tuple[int, int]]:
     """Return the native pixel resolution of every connected display."""
-    import subprocess, re
     try:
         out = subprocess.check_output(
             ["system_profiler", "SPDisplaysDataType"], text=True, timeout=10
@@ -159,7 +135,6 @@ def get_display_resolutions() -> list[tuple[int, int]]:
 
 def log_image_quality(path: Path):
     """Log the downloaded image resolution and flag it if it's below any display's native res."""
-    from PIL import Image
     with Image.open(path) as img:
         w, h = img.size
 
@@ -180,122 +155,84 @@ def log_image_quality(path: Path):
 
 
 def get_image_for_apod(apod: dict, target_date: date) -> Path | None:
-    """Download the APOD image. Returns local Path on success, None on failure."""
+    """Download the APOD image. Returns local Path on success, None on failure.
+
+    On video days NASA's hdurl is a still frame from the video, so it works the same way."""
+    img_url = apod.get("hdurl")
+    if not img_url:
+        logging.warning("APOD for %s has no image (media_type=%s)",
+                        target_date.isoformat(), apod.get("media_type"))
+        return None
+
     IMAGES_DIR.mkdir(parents=True, exist_ok=True)
-
-    if apod["media_type"] == "image":
-        img_url = apod.get("hdurl") or apod["url"]
-        ext = Path(urllib.parse.urlparse(img_url).path).suffix or ".jpg"
-        dest = IMAGES_DIR / f"{target_date.isoformat()}{ext}"
-
-        if dest.exists() and validate_image(dest):
-            return dest
-
-        if not download_file(img_url, dest):
-            return None
-        if not validate_image(dest):
-            dest.unlink(missing_ok=True)
-            return None
-        log_image_quality(dest)
+    ext = Path(urllib.parse.urlparse(img_url).path).suffix or ".jpg"
+    dest = IMAGES_DIR / f"{target_date.isoformat()}{ext}"
+    if dest.exists() and validate_image(dest):
         return dest
 
-    elif apod["media_type"] == "video":
-        vid_id = extract_youtube_id(apod.get("url", ""))
-        if not vid_id:
-            logging.warning("Could not extract YouTube ID from: %s", apod.get("url"))
-            return None
-
-        dest = IMAGES_DIR / f"{target_date.isoformat()}.jpg"
-        if dest.exists() and validate_image(dest):
-            return dest
-
-        # Try HD thumbnail first, fall back to medium quality
-        for quality in ("maxresdefault", "mqdefault"):
-            thumb_url = f"https://img.youtube.com/vi/{vid_id}/{quality}.jpg"
-            if download_file(thumb_url, dest) and validate_image(dest):
-                log_image_quality(dest)
-                return dest
-            dest.unlink(missing_ok=True)
-
-        logging.warning("All YouTube thumbnails failed for video ID: %s", vid_id)
-        return None
-
-    else:
-        logging.warning("Unknown media_type: %s", apod.get("media_type"))
-        return None
+    if download_file(img_url, dest) and validate_image(dest):
+        log_image_quality(dest)
+        return dest
+    dest.unlink(missing_ok=True)
+    return None
 
 
-def set_wallpaper(image_path: Path):
-    """Set the wallpaper on all connected displays via AppleScript."""
-    posix_path = str(image_path.resolve())
-    # Sanitize for AppleScript string embedding: escape backslashes, quotes,
-    # and strip control characters (newlines, null bytes) that would break the script
-    safe_path = (
-        posix_path
-        .replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace("\n", "")
-        .replace("\r", "")
-        .replace("\0", "")
-    )
+def set_wallpaper(image_path: Path) -> bool:
+    """Set the wallpaper on every connected display. Returns True on success.
 
-    script = f"""
-tell application "System Events"
-    set picFile to POSIX file "{safe_path}"
-    set desktopList to a reference to every desktop
-    repeat with d in desktopList
-        set picture of d to picFile
-    end repeat
-end tell
-"""
-    result = subprocess.run(
-        ["osascript", "-e", script],
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0:
-        logging.error("System Events osascript failed: %s", result.stderr.strip())
-        # Fallback: Finder approach for primary display
-        fallback = f'tell application "Finder" to set desktop picture to POSIX file "{safe_path}"'
-        fb_result = subprocess.run(
-            ["osascript", "-e", fallback],
-            capture_output=True,
-            text=True,
-        )
-        if fb_result.returncode != 0:
-            logging.error("Finder fallback also failed: %s", fb_result.stderr.strip())
-        else:
-            logging.info("Wallpaper set via Finder fallback: %s", posix_path)
-    else:
-        logging.info("Wallpaper set on all displays: %s", posix_path)
+    NSWorkspace needs no Automation permission, unlike scripting System Events or Finder."""
+    url = NSURL.fileURLWithPath_(str(image_path.resolve()))
+    workspace = NSWorkspace.sharedWorkspace()
+    screens = NSScreen.screens() or []
+    if not screens:
+        logging.error("No displays found; can't set the wallpaper")
+        return False
+
+    all_ok = True
+    for screen in screens:
+        # Keep each display's existing scaling and fill colour
+        options = workspace.desktopImageOptionsForScreen_(screen) or {}
+        ok, error = workspace.setDesktopImageURL_forScreen_options_error_(url, screen, options, None)
+        if not ok:
+            logging.error("Couldn't set wallpaper on %s: %s", screen.localizedName(), error)
+            all_ok = False
+
+    if all_ok:
+        logging.info("Wallpaper set on %d display(s): %s", len(screens), image_path)
+    return all_ok
+
+
+def apply(target: date, entry: HistoryEntry):
+    if not set_wallpaper(Path(entry.path)):
+        sys.exit(1)
+    set_current_date(target)
 
 
 def main():
     setup_logging()
 
     parser = argparse.ArgumentParser(description="Fetch NASA APOD and set as wallpaper")
-    parser.add_argument("--date", default=None, help="Date to fetch (YYYY-MM-DD), defaults to today")
+    parser.add_argument(
+        "--date", default=None,
+        help="Date to fetch (YYYY-MM-DD); defaults to the latest APOD (US Eastern date)",
+    )
     args = parser.parse_args()
 
-    target = date.fromisoformat(args.date) if args.date else date.today()
+    target = date.fromisoformat(args.date) if args.date else apod_today()
     date_str = target.isoformat()
 
     logging.info("Starting APOD fetch for %s", date_str)
 
-    history = load_history()
-
     # Idempotency: if already downloaded and file exists, just re-set the wallpaper
-    if date_str in history and Path(history[date_str]["path"]).exists():
+    entry = get_entry(target)
+    if entry and entry.image_exists:
         logging.info("Already have image for %s, re-applying wallpaper.", date_str)
-        set_wallpaper(Path(history[date_str]["path"]))
-        print(f"Wallpaper already set for {date_str}: {history[date_str].get('title', '')}")
+        apply(target, entry)
+        print(f"Wallpaper already set for {date_str}: {entry.title}")
         return
 
     try:
         apod = fetch_apod(target)
-    except requests.HTTPError as e:
-        logging.error("APOD API HTTP error: %s", e)
-        sys.exit(1)
     except Exception as e:
         logging.error("APOD API error: %s", e)
         sys.exit(1)
@@ -304,27 +241,22 @@ def main():
 
     img_path = get_image_for_apod(apod, target)
     if img_path is None:
-        logging.warning(
-            "No usable image for %s (media_type=%s). Skipping wallpaper update.",
-            date_str,
-            apod.get("media_type"),
-        )
-        # Exit 0: not a fatal error, don't trigger launchd retry loop
-        sys.exit(0)
+        logging.warning("No usable image for %s. Skipping wallpaper update.", date_str)
+        sys.exit(1)
 
-    history[date_str] = {
-        "path": str(img_path),
-        "title": apod.get("title", ""),
-        "url": apod.get("url", ""),
-        "hdurl": apod.get("hdurl", ""),
-        "media_type": apod.get("media_type", ""),
-        "explanation": apod.get("explanation", ""),
-    }
-    save_history(history)
+    entry = HistoryEntry(
+        path=str(img_path),
+        title=apod.get("title", ""),
+        page_url=apod.get("permalink") or apod.get("url", ""),
+        hdurl=apod.get("hdurl", ""),
+        media_type=apod.get("media_type", ""),
+        explanation=apod.get("explanation", ""),
+    )
+    save_entry(target, entry)
 
-    set_wallpaper(img_path)
-    print(f"Wallpaper updated: {apod.get('title', date_str)}")
-    logging.info("Done. Set wallpaper for %s: %s", date_str, apod.get("title"))
+    apply(target, entry)
+    print(f"Wallpaper updated: {entry.title or date_str}")
+    logging.info("Done. Set wallpaper for %s: %s", date_str, entry.title)
 
 
 if __name__ == "__main__":
