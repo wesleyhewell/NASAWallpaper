@@ -16,7 +16,7 @@ Automatically sets your macOS desktop wallpaper to NASA's [Astronomy Picture of 
 - [Homebrew](https://brew.sh)
 - uv: `brew install uv`
 
-You don't need to install Python yourself. The installer has uv download its own copy of the Python version named in `.python-version` (currently 3.14), which Homebrew upgrades can't remove.
+You don't need to install Python yourself. The installer has uv download its own copy of the Python version named in `.python-version`, which Homebrew upgrades can't remove.
 
 ## Installation
 
@@ -47,7 +47,7 @@ After installation, a **NASA** entry appears in your menu bar. Click it to acces
 | **Fetch Today Now** | Manually triggers a fetch without waiting for 6am |
 | **Quit** | Closes the menu bar app until you start it again or log in |
 
-You get a notification when a fetch finishes, or when it fails.
+When you use **Revert to Yesterday** or **Fetch Today Now**, you get a notification when the fetch finishes or fails. The 6am fetch runs without notifications; if a morning's picture didn't change, check `~/.nasa_wallpaper/logs/fetch.log`.
 
 "Today" means the current date in US Eastern time, because that's when NASA publishes each picture. From timezones ahead of New York, you get the newest picture NASA has posted.
 
@@ -133,7 +133,7 @@ When nothing else uses the old version any more, remove it with `uv python unins
 ./uninstall.sh
 ```
 
-This removes the launchd agents so the app stops running. Your downloaded images and config are kept at `~/.nasa_wallpaper/`. To remove those too:
+This removes the launchd agents so the app stops running. Your downloaded images and history are kept at `~/.nasa_wallpaper/`. To remove those too:
 
 ```bash
 rm -rf ~/.nasa_wallpaper
@@ -143,7 +143,7 @@ rm -rf ~/.nasa_wallpaper
 
 ```
 NASAWallpaper/
-├── config.py           # Shared paths, API key and APOD date rules
+├── config.py           # Shared paths, APOD feed address and date rules
 ├── history.py          # Download history and the current wallpaper's date
 ├── nasa_wallpaper.py   # APOD fetcher and wallpaper setter
 ├── menu_bar_app.py     # Persistent menu bar app (rumps)

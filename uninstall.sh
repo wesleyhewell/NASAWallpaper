@@ -22,5 +22,5 @@ done
 echo
 echo "LaunchAgents removed. The app will no longer run at login or 6am."
 echo
-echo "Downloaded images and config are still at: $DATA_DIR/"
+echo "Downloaded images and history are still at: $DATA_DIR/"
 echo "To delete them: rm -rf $DATA_DIR"

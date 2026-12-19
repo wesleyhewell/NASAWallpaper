@@ -5,7 +5,7 @@ PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=common.sh
 source "$PROJECT_DIR/common.sh"
 
-PYTHON_VERSION="$(cat "$PROJECT_DIR/.python-version")"  # Change Python here only
+PYTHON_VERSION="$(cat "$PROJECT_DIR/.python-version")"  # To change Python, edit .python-version
 VENV="$PROJECT_DIR/.venv"
 VENV_PYTHON="$VENV/bin/python3"
 
@@ -42,9 +42,11 @@ echo "Installing Python dependencies from requirements.txt..."
 "$UV" pip sync --quiet --python "$VENV_PYTHON" "$PROJECT_DIR/requirements.txt"
 
 # rumps can only show notifications when an Info.plist with a bundle ID sits
-# beside the Python binary. --clear above deletes it, so write it every time.
-/usr/libexec/PlistBuddy -c 'Add :CFBundleIdentifier string "com.nasawallpaper.menubar"' \
-    "$VENV/bin/Info.plist" >/dev/null
+# beside the Python binary. Start from a fresh file so PlistBuddy's Add can't
+# fail on a key that's already there.
+INFO_PLIST="$VENV/bin/Info.plist"
+rm -f "$INFO_PLIST"
+/usr/libexec/PlistBuddy -c "Add :CFBundleIdentifier string $MENUBAR_LABEL" "$INFO_PLIST" >/dev/null
 
 # --- 3. Create runtime data directories ---
 mkdir -p "$DATA_DIR/images" "$DATA_DIR/logs"

@@ -18,6 +18,7 @@ import re
 import subprocess
 import sys
 import urllib.parse
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 
@@ -202,10 +203,30 @@ def set_wallpaper(image_path: Path) -> bool:
     return all_ok
 
 
-def apply(target: date, entry: HistoryEntry):
-    if not set_wallpaper(Path(entry.path)):
-        sys.exit(1)
+def set_and_record_wallpaper(target: date, entry: HistoryEntry) -> bool:
+    """Set the entry's image as the wallpaper and remember it as the current one."""
+    if not set_wallpaper(entry.path):
+        return False
     set_current_date(target)
+    return True
+
+
+def with_page_url(target: date, entry: HistoryEntry) -> HistoryEntry:
+    """Entries saved before the move to science.nasa.gov have no page link, so
+    View Current APOD can't open them. Look it up and save it. Best effort:
+    on any error the entry is returned unchanged."""
+    if entry.page_url:
+        return entry
+    try:
+        page_url = fetch_apod(target).get("permalink", "")
+    except Exception as e:
+        logging.info("Couldn't look up the page link for %s: %s", target.isoformat(), e)
+        return entry
+    if not page_url:
+        return entry
+    entry = replace(entry, page_url=page_url)
+    save_entry(target, entry)
+    return entry
 
 
 def main():
@@ -227,12 +248,17 @@ def main():
     entry = get_entry(target)
     if entry and entry.image_exists:
         logging.info("Already have image for %s, re-applying wallpaper.", date_str)
-        apply(target, entry)
+        entry = with_page_url(target, entry)
+        if not set_and_record_wallpaper(target, entry):
+            sys.exit(1)
         print(f"Wallpaper already set for {date_str}: {entry.title}")
         return
 
     try:
         apod = fetch_apod(target)
+    except NotPublishedYet as e:
+        logging.info("%s", e)
+        sys.exit(1)
     except Exception as e:
         logging.error("APOD API error: %s", e)
         sys.exit(1)
@@ -245,7 +271,7 @@ def main():
         sys.exit(1)
 
     entry = HistoryEntry(
-        path=str(img_path),
+        path=img_path,
         title=apod.get("title", ""),
         page_url=apod.get("permalink") or apod.get("url", ""),
         hdurl=apod.get("hdurl", ""),
@@ -254,7 +280,8 @@ def main():
     )
     save_entry(target, entry)
 
-    apply(target, entry)
+    if not set_and_record_wallpaper(target, entry):
+        sys.exit(1)
     print(f"Wallpaper updated: {entry.title or date_str}")
     logging.info("Done. Set wallpaper for %s: %s", date_str, entry.title)
 

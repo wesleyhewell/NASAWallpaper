@@ -20,7 +20,7 @@ from AppKit import NSApplication, NSApplicationActivationPolicyAccessory
 from Foundation import NSNotificationCenter, NSObject
 
 from config import APOD_HOME, LOGS_DIR, apod_today
-from history import get_current_date, get_entry
+from history import get_current_entry, get_entry
 
 VENV_PYTHON = str(Path(__file__).parent / ".venv" / "bin" / "python3")
 FETCHER = str(Path(__file__).parent / "nasa_wallpaper.py")
@@ -93,9 +93,12 @@ class NASAWallpaperApp(rumps.App):
         return None
 
     def open_current(self, _):
-        day = get_current_date()
-        entry = get_entry(day) if day else None
-        webbrowser.open(entry.page_url if entry and entry.page_url else APOD_HOME)
+        current = get_current_entry()
+        if current:
+            _, entry = current
+            webbrowser.open(entry.page_url or APOD_HOME)
+        else:
+            webbrowser.open(APOD_HOME)
 
     def revert_yesterday(self, _):
         self._start_fetch(apod_today() - timedelta(days=1), "Reverting...")
@@ -132,10 +135,11 @@ class NASAWallpaperApp(rumps.App):
         """Re-apply the current wallpaper when a display is connected or disconnected."""
         if self._pending_proc is not None:
             return  # The running fetch will set the wallpaper on every display
-        day = get_current_date()
-        entry = get_entry(day) if day else None
-        if entry and entry.image_exists:
-            launch_fetcher(day)
+        current = get_current_entry()
+        if current:
+            day, entry = current
+            if entry.image_exists:
+                launch_fetcher(day)
 
 
 if __name__ == "__main__":
